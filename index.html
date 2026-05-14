@@ -384,7 +384,27 @@
     }
 
     .picker-actions input {
-      display: none;
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .selection-status {
+      margin: 10px 2px 0;
+      min-height: 18px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .selection-status[data-tone="warn"] {
+      color: #ffd27a;
+    }
+
+    .selection-status[data-tone="ok"] {
+      color: #86e9b3;
     }
 
     .empty {
@@ -838,6 +858,7 @@
             <label for="filePicker">Choose Files</label>
             <input id="filePicker" type="file" multiple accept="image/*,video/*">
           </div>
+          <p class="selection-status" id="selectionStatus" data-tone="info">Folder selection may return no files on iOS. Choose Files is the fallback.</p>
         </header>
 
         <div class="empty" id="emptyState">
@@ -877,6 +898,7 @@
     const mediaGrid = document.getElementById("mediaGrid");
     const emptyState = document.getElementById("emptyState");
     const libraryMeta = document.getElementById("libraryMeta");
+    const selectionStatus = document.getElementById("selectionStatus");
     const viewerStage = document.getElementById("viewerStage");
     const viewerCounter = document.getElementById("viewerCounter");
     const prevMedia = document.getElementById("prevMedia");
@@ -889,6 +911,11 @@
     let touchStartY = 0;
     let toastTimer = 0;
     let videoControlsTimer = 0;
+    let folderPickerTimer = 0;
+    let videoThumbnailObserver = null;
+    let activePosterCaptures = 0;
+    const pendingPosterCaptures = [];
+    const MAX_ACTIVE_POSTER_CAPTURES = 1;
 
     function showView(name) {
       views.forEach((view) => {
@@ -908,6 +935,11 @@
       toastTimer = setTimeout(() => {
         toast.classList.remove("is-visible");
       }, 1800);
+    }
+
+    function setSelectionStatus(message, tone = "info") {
+      selectionStatus.textContent = message;
+      selectionStatus.dataset.tone = tone;
     }
 
     function openConfig() {
@@ -967,17 +999,41 @@
       return a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" });
     }
 
-    function handleFiles(fileList) {
-      const files = Array.from(fileList || []).filter(isSupportedMedia);
+    function handleFiles(fileList, source = "files") {
+      const receivedFiles = Array.from(fileList || []);
+      if (receivedFiles.length === 0) {
+        const message = source === "folder"
+          ? "Folder picker returned no files here. Use Choose Files and multi-select media."
+          : "No files selected.";
+        setSelectionStatus(message, "warn");
+        showToast("No files selected");
+        return;
+      }
+
+      const files = receivedFiles.filter(isSupportedMedia);
+      if (files.length === 0) {
+        setSelectionStatus("Selected files were not photos or videos.", "warn");
+        showToast("No photos or videos found");
+        return;
+      }
+
       releaseMedia();
       mediaItems = files.map(makeMediaItem).sort(sortMedia);
       renderGrid();
       updateMeta();
-      if (mediaItems.length === 0) {
-        showToast("No photos or videos found");
-      } else {
-        showToast(`${mediaItems.length} items loaded`);
-      }
+      setSelectionStatus(`${mediaItems.length} items loaded from ${source}.`, "ok");
+      showToast(`${mediaItems.length} items loaded`);
+    }
+
+    function handleFolderSelection(event) {
+      clearTimeout(folderPickerTimer);
+      handleFiles(event.target.files, "folder");
+      event.target.value = "";
+    }
+
+    function handleFileSelection(event) {
+      handleFiles(event.target.files, "files");
+      event.target.value = "";
     }
 
     function updateMeta() {
@@ -999,6 +1055,7 @@
     }
 
     function renderGrid() {
+      resetVideoThumbnailQueue();
       mediaGrid.innerHTML = "";
       emptyState.style.display = mediaItems.length ? "none" : "grid";
       const fragment = document.createDocumentFragment();
@@ -1012,14 +1069,14 @@
         if (item.type === "video") {
           button.classList.add("video-tile");
           const video = document.createElement("video");
-          video.src = item.url;
+          video.dataset.src = item.url;
           video.muted = true;
           video.playsInline = true;
-          video.preload = "metadata";
+          video.preload = "none";
           button.appendChild(video);
           button.appendChild(makeVideoFallback(item));
           button.appendChild(makeVideoBadge());
-          captureVideoPoster(video, button);
+          observeVideoTile(video, button);
         } else {
           const image = document.createElement("img");
           image.src = item.url;
@@ -1061,7 +1118,72 @@
       });
     }
 
-    function captureVideoPoster(video, tile) {
+    function resetVideoThumbnailQueue() {
+      if (videoThumbnailObserver) {
+        videoThumbnailObserver.disconnect();
+        videoThumbnailObserver = null;
+      }
+      pendingPosterCaptures.length = 0;
+      activePosterCaptures = 0;
+    }
+
+    function observeVideoTile(video, tile) {
+      const observer = getVideoThumbnailObserver();
+      if (!observer) {
+        queueVideoPosterCapture(video, tile);
+        return;
+      }
+      observer.observe(tile);
+    }
+
+    function getVideoThumbnailObserver() {
+      if (!("IntersectionObserver" in window)) return null;
+      if (videoThumbnailObserver) return videoThumbnailObserver;
+      videoThumbnailObserver = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          videoThumbnailObserver.unobserve(entry.target);
+          const video = entry.target.querySelector("video");
+          if (video) queueVideoPosterCapture(video, entry.target);
+        });
+      }, {
+        rootMargin: "700px 0px",
+        threshold: 0.01
+      });
+      return videoThumbnailObserver;
+    }
+
+    function queueVideoPosterCapture(video, tile) {
+      if (video.dataset.posterQueued === "true") return;
+      video.dataset.posterQueued = "true";
+      pendingPosterCaptures.push({ video, tile });
+      runNextVideoPosterCapture();
+    }
+
+    function runNextVideoPosterCapture() {
+      if (activePosterCaptures >= MAX_ACTIVE_POSTER_CAPTURES) return;
+      const job = pendingPosterCaptures.shift();
+      if (!job) return;
+      if (!job.tile.isConnected) {
+        runNextVideoPosterCapture();
+        return;
+      }
+      activePosterCaptures += 1;
+      captureVideoPoster(job.video, job.tile, () => {
+        activePosterCaptures = Math.max(0, activePosterCaptures - 1);
+        runNextVideoPosterCapture();
+      });
+    }
+
+    function captureVideoPoster(video, tile, done = () => {}) {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        done();
+      };
+
       const cleanup = () => {
         video.removeEventListener("loadedmetadata", onLoadedMetadata);
         video.removeEventListener("seeked", onSeeked);
@@ -1069,9 +1191,9 @@
       };
 
       const onError = () => {
-        cleanup();
         const fallback = tile.querySelector(".video-fallback span");
         if (fallback) fallback.textContent = "Preview unavailable";
+        finish();
       };
 
       const onSeeked = () => {
@@ -1090,7 +1212,7 @@
           video.poster = canvas.toDataURL("image/jpeg", 0.72);
           tile.classList.add("has-poster");
           video.currentTime = 0;
-          cleanup();
+          finish();
         } catch (error) {
           onError();
         }
@@ -1113,6 +1235,11 @@
       video.addEventListener("loadedmetadata", onLoadedMetadata, { once: true });
       video.addEventListener("seeked", onSeeked);
       video.addEventListener("error", onError, { once: true });
+      if (video.dataset.src && !video.src) {
+        video.src = video.dataset.src;
+      }
+      video.preload = "metadata";
+      video.load();
     }
 
     function openViewer(index) {
@@ -1319,8 +1446,15 @@
     document.getElementById("closeViewer").addEventListener("click", () => showView("gallery"));
     prevMedia.addEventListener("click", showPrevious);
     nextMedia.addEventListener("click", showNext);
-    folderPicker.addEventListener("change", (event) => handleFiles(event.target.files));
-    filePicker.addEventListener("change", (event) => handleFiles(event.target.files));
+    folderPicker.addEventListener("click", () => {
+      clearTimeout(folderPickerTimer);
+      setSelectionStatus("Opening folder picker...", "info");
+      folderPickerTimer = setTimeout(() => {
+        setSelectionStatus("If the folder picker did not load anything, use Choose Files instead.", "warn");
+      }, 1800);
+    });
+    folderPicker.addEventListener("change", handleFolderSelection);
+    filePicker.addEventListener("change", handleFileSelection);
     viewerStage.addEventListener("touchstart", onStageTouchStart, { passive: true });
     viewerStage.addEventListener("touchend", onStageTouchEnd, { passive: true });
 
